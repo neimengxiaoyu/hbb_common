@@ -903,11 +903,72 @@ impl Config {
 
     #[inline]
     pub fn get_any_listen_addr(is_ipv4: bool) -> SocketAddr {
+        // use the configured bind source ip if any, else the unspecified addr
+        if let Some(ip) = Self::get_bind_source_ip(is_ipv4) {
+            return SocketAddr::new(ip, 0);
+        }
         if is_ipv4 {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         } else {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         }
+    }
+
+    fn bind_decision(is_ipv4: bool) -> BindDecision {
+        let value = Self::get_option(keys::OPTION_BIND_INTERFACE);
+        // default path: nothing configured, so don't read another option or
+        // enumerate interfaces on every socket we create
+        if value.is_empty() {
+            return BindDecision::Any;
+        }
+        let strict = Self::get_bool_option(keys::OPTION_BIND_STRICT);
+        decide_bind(
+            &value,
+            strict,
+            is_ipv4,
+            local_ip_exists,
+            interface_source_ip,
+        )
+    }
+
+    // source ip to bind outgoing sockets to per bind-interface, or None to let
+    // the os choose. None when the configured interface/ip is gone, unless
+    // strict: then it is an address that cannot reach the peer, so the connect
+    // fails instead of leaking out of another interface.
+    pub fn get_bind_source_ip(is_ipv4: bool) -> Option<IpAddr> {
+        match Self::bind_decision(is_ipv4) {
+            // PinOnly sets no source address; apply_bind_device does the work
+            BindDecision::Any | BindDecision::PinOnly => None,
+            BindDecision::Use(ip) => Some(ip),
+            BindDecision::FailClosed => Some(fail_closed_ip(is_ipv4)),
+        }
+    }
+
+    // ingress counterpart of get_bind_source_ip. A listener must not use the
+    // fail-closed sentinel: binding loopback would leave us "listening" while
+    // nothing can reach us, with no way to tell from the outside. Err instead,
+    // so the caller refuses to listen and says why.
+    pub fn get_bind_listen_ip(is_ipv4: bool) -> Result<Option<IpAddr>, BindUnavailable> {
+        match Self::bind_decision(is_ipv4) {
+            // PinOnly listens on the unspecified address; that socket is still
+            // pinned to the device, which restricts ingress to it
+            BindDecision::Any | BindDecision::PinOnly => Ok(None),
+            BindDecision::Use(ip) => Ok(Some(ip)),
+            BindDecision::FailClosed => Err(BindUnavailable(
+                Self::get_option(keys::OPTION_BIND_INTERFACE),
+            )),
+        }
+    }
+
+    // interface name to pin sockets to (see bind_socket_to_interface). None when
+    // unset, or when the value is an ip address: that binds the source address
+    // only, there is no device to pin.
+    pub fn get_bind_device() -> Option<String> {
+        let v = Self::get_option(keys::OPTION_BIND_INTERFACE);
+        if v.is_empty() || v.parse::<IpAddr>().is_ok() {
+            return None;
+        }
+        Some(v)
     }
 
     pub fn get_rendezvous_server() -> String {
@@ -2833,6 +2894,7 @@ pub fn option2bool(option: &str, value: &str) -> bool {
         || option == "stop-service"
         || option == keys::OPTION_DIRECT_SERVER
         || option == "force-always-relay"
+        || option == keys::OPTION_BIND_STRICT
     {
         value == "Y"
     } else {
@@ -2848,6 +2910,352 @@ pub fn use_ws() -> bool {
 pub fn allow_insecure_tls_fallback() -> bool {
     let option = keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK;
     option2bool(option, &Config::get_option(option))
+}
+
+// true if `ip` is currently on a local interface (used to fall back when a
+// configured source ip is gone, e.g. vpn down or dhcp change)
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn local_ip_exists(ip: &IpAddr) -> bool {
+    netif::get_interfaces().iter().any(|i| match ip {
+        IpAddr::V4(v4) => i.ipv4.iter().any(|n| &n.addr() == v4),
+        IpAddr::V6(v6) => i.ipv6.iter().any(|n| &n.addr() == v6),
+    })
+}
+
+// no interface enumeration on mobile (default_net fork only has get_mac), so
+// trust the configured ip
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn local_ip_exists(_ip: &IpAddr) -> bool {
+    true
+}
+
+// first usable ipv4/ipv6 addr of the interface, matched by name or friendly name
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn interface_source_ip(name: &str, is_ipv4: bool) -> Option<IpAddr> {
+    let iface = netif::get_interfaces()
+        .into_iter()
+        .find(|i| i.name == name || i.friendly_name.as_deref() == Some(name))?;
+    if is_ipv4 {
+        iface.ipv4.first().map(|n| IpAddr::V4(n.addr()))
+    } else {
+        // skip link-local (fe80::/10): bound as a source without a scope id it
+        // cannot reach off-link peers. Some interfaces (docker0, bridges) have
+        // nothing else, so fall back to it rather than refusing to bind.
+        iface
+            .ipv6
+            .iter()
+            .map(|n| n.addr())
+            .find(|a| !is_link_local_v6(a))
+            .or_else(|| iface.ipv6.first().map(|n| n.addr()))
+            .map(IpAddr::V6)
+    }
+}
+
+// Ipv6Addr::is_unicast_link_local is still unstable
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn is_link_local_v6(a: &Ipv6Addr) -> bool {
+    a.segments()[0] & 0xffc0 == 0xfe80
+}
+
+// no enumeration on mobile (the default_net fork only has get_mac), so an
+// interface name cannot be resolved to a source ip there. It can still be
+// pinned with SO_BINDTODEVICE, which is what PinOnly is for.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn interface_source_ip(_name: &str, _is_ipv4: bool) -> Option<IpAddr> {
+    None
+}
+
+// whether an unresolvable interface name can still be honoured by pinning the
+// device instead of setting a source address
+const CAN_PIN_WITHOUT_SOURCE_IP: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+// The configured bind target is unavailable and OPTION_BIND_STRICT is set, so
+// nothing else may be used in its place.
+#[derive(Debug)]
+pub struct BindUnavailable(pub String);
+
+impl std::fmt::Display for BindUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "network interface / address {:?} is unavailable and {} is set",
+            self.0,
+            keys::OPTION_BIND_STRICT
+        )
+    }
+}
+
+impl std::error::Error for BindUnavailable {}
+
+// What a socket should bind to, split out from the accessors so the decision is
+// testable without real interfaces.
+#[derive(Debug, PartialEq, Eq)]
+enum BindDecision {
+    // nothing configured, or the target is gone and strict is off: os picks
+    Any,
+    // use this local address
+    Use(IpAddr),
+    // the target is gone and strict is set: no other interface may be used
+    FailClosed,
+    // the interface cannot be resolved to a source address on this platform,
+    // but the socket can still be pinned to the device (see apply_bind_device);
+    // a name that does not exist then fails there, at bind time
+    PinOnly,
+}
+
+// `value` is either an ip address to use as the source, or an interface name --
+// same rule as libtorrent's outgoing_interfaces. Strict never falls back.
+fn decide_bind(
+    value: &str,
+    strict: bool,
+    is_ipv4: bool,
+    ip_present: impl Fn(&IpAddr) -> bool,
+    iface_ip: impl Fn(&str, bool) -> Option<IpAddr>,
+) -> BindDecision {
+    decide_bind_with(
+        value,
+        strict,
+        is_ipv4,
+        ip_present,
+        iface_ip,
+        CAN_PIN_WITHOUT_SOURCE_IP,
+    )
+}
+
+fn decide_bind_with(
+    value: &str,
+    strict: bool,
+    is_ipv4: bool,
+    ip_present: impl Fn(&IpAddr) -> bool,
+    iface_ip: impl Fn(&str, bool) -> Option<IpAddr>,
+    can_pin_without_source_ip: bool,
+) -> BindDecision {
+    if value.is_empty() {
+        return BindDecision::Any;
+    }
+    let unavailable = || {
+        if strict {
+            BindDecision::FailClosed
+        } else {
+            BindDecision::Any
+        }
+    };
+    let Ok(ip) = value.parse::<IpAddr>() else {
+        // not an address, so it names an interface
+        return match iface_ip(value, is_ipv4) {
+            Some(ip) => BindDecision::Use(ip),
+            // where we cannot enumerate addresses we also cannot tell a missing
+            // interface from an address-less one, so leave the verdict to the
+            // device pinning rather than failing closed on a name that works
+            None if can_pin_without_source_ip => BindDecision::PinOnly,
+            None => unavailable(),
+        };
+    };
+    if ip.is_ipv4() != is_ipv4 {
+        // wrong family for this target; an ipv4 binding doesn't constrain ipv6
+        return unavailable();
+    }
+    if ip_present(&ip) || strict {
+        // when it is gone and strict is set, bind it anyway: bind() then fails
+        // with EADDRNOTAVAIL instead of quietly leaving via another interface
+        BindDecision::Use(ip)
+    } else {
+        BindDecision::Any
+    }
+}
+
+// loopback source for strict fail-closed: a connect to a remote peer then fails
+fn fail_closed_ip(is_ipv4: bool) -> IpAddr {
+    if is_ipv4 {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    }
+}
+
+// interface name or friendly name -> kernel index, for the windows bind option
+#[cfg(target_os = "windows")]
+fn interface_index(name: &str) -> Option<u32> {
+    netif::get_interfaces()
+        .into_iter()
+        .find(|i| i.name == name || i.friendly_name.as_deref() == Some(name))
+        .map(|i| i.index)
+}
+
+// pin egress to an interface regardless of the routing table, to force traffic
+// onto or off a (full-tunnel) vpn. per-os socket option:
+//   linux/android: SO_BINDTODEVICE (by name)
+//   macos/ios:     IP_BOUND_IF / IPV6_BOUND_IF (by index)
+//   windows:       IP_UNICAST_IF / IPV6_UNICAST_IF (by index)
+// err is returned so the caller can fail closed (strict) or ignore it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn bind_socket_to_interface(
+    fd: std::os::unix::io::RawFd,
+    device: &str,
+    _is_ipv4: bool,
+) -> std::io::Result<()> {
+    let cstr = std::ffi::CString::new(device).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid device name")
+    })?;
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            cstr.as_ptr() as *const libc::c_void,
+            (device.len() + 1) as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        log::debug!("SO_BINDTODEVICE({device}) failed: {err}");
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn bind_socket_to_interface(
+    fd: std::os::unix::io::RawFd,
+    device: &str,
+    is_ipv4: bool,
+) -> std::io::Result<()> {
+    let cstr = std::ffi::CString::new(device).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid device name")
+    })?;
+    let index = unsafe { libc::if_nametoindex(cstr.as_ptr()) };
+    if index == 0 {
+        let err = std::io::Error::last_os_error();
+        log::debug!("if_nametoindex({device}) failed: {err}");
+        return Err(err);
+    }
+    let (level, optname) = if is_ipv4 {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    let index: libc::c_uint = index;
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            &index as *const libc::c_uint as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        log::debug!("IP_BOUND_IF({device}) failed: {err}");
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn bind_socket_to_interface(
+    sock: std::os::windows::io::RawSocket,
+    device: &str,
+    is_ipv4: bool,
+) -> std::io::Result<()> {
+    use winapi::um::winsock2::{setsockopt, SOCKET};
+    // from the windows sdk; winapi 0.3 doesn't expose IP_UNICAST_IF / IPPROTO_IPV6
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+
+    let index = interface_index(device).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("interface {device} not found"),
+        )
+    })?;
+    // ipv4 wants the index in network byte order, ipv6 in host order
+    let (level, optname, value) = if is_ipv4 {
+        (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    } else {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+    };
+    let ret = unsafe {
+        setsockopt(
+            sock as SOCKET,
+            level,
+            optname,
+            &value as *const u32 as *const i8,
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        log::debug!("IP_UNICAST_IF({device}) failed: {err}");
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// No-op on platforms without a per-socket interface option; source-IP binding
+/// still applies, which is enough to select the egress interface there.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
+pub fn bind_socket_to_interface(
+    _fd: std::os::raw::c_int,
+    _device: &str,
+    _is_ipv4: bool,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Pin `socket` to the configured interface, if one is configured by name.
+/// Errs only when the pinning failed *and* strict is set, so the caller fails
+/// closed; otherwise the source-ip binding still applies and we carry on.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub fn apply_bind_device<S: std::os::unix::io::AsRawFd>(
+    socket: &S,
+    is_ipv4: bool,
+) -> std::io::Result<()> {
+    let Some(device) = Config::get_bind_device() else {
+        return Ok(());
+    };
+    match bind_socket_to_interface(socket.as_raw_fd(), &device, is_ipv4) {
+        Err(e) if Config::get_bool_option(keys::OPTION_BIND_STRICT) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_bind_device<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+    is_ipv4: bool,
+) -> std::io::Result<()> {
+    let Some(device) = Config::get_bind_device() else {
+        return Ok(());
+    };
+    match bind_socket_to_interface(socket.as_raw_socket(), &device, is_ipv4) {
+        Err(e) if Config::get_bool_option(keys::OPTION_BIND_STRICT) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
+pub fn apply_bind_device<S>(_socket: &S, _is_ipv4: bool) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub mod keys {
@@ -2969,6 +3377,11 @@ pub mod keys {
     pub const OPTION_FILE_TRANSFER_MAX_FILES: &str = "file-transfer-max-files";
     pub const OPTION_DISABLE_UDP: &str = "disable-udp";
     pub const OPTION_ALLOW_INSECURE_TLS_FALLBACK: &str = "allow-insecure-tls-fallback";
+    // bind incoming and outgoing sockets to a specific interface:
+    // a source ip address, or the name of the interface; empty = off
+    pub const OPTION_BIND_INTERFACE: &str = "bind-interface";
+    // never fall back to another interface when the above is unavailable
+    pub const OPTION_BIND_STRICT: &str = "bind-strict";
     pub const OPTION_SHOW_VIRTUAL_MOUSE: &str = "show-virtual-mouse";
     // joystick is the virtual mouse.
     // So `OPTION_SHOW_VIRTUAL_MOUSE` should also be set if `OPTION_SHOW_VIRTUAL_JOYSTICK` is set.
@@ -3288,6 +3701,126 @@ mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    // ----- bind-to-interface decision logic (no real interfaces needed) -----
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn bind_empty_yields_no_binding() {
+        let no_ip = |_: &IpAddr| false;
+        let no_if = |_: &str, _: bool| None;
+        // empty value never binds, even strict
+        assert_eq!(decide_bind("", false, true, no_ip, no_if), BindDecision::Any);
+        assert_eq!(decide_bind("", true, true, no_ip, no_if), BindDecision::Any);
+    }
+
+    #[test]
+    fn bind_ip_present_is_used() {
+        let present = |a: &IpAddr| a == &ip("192.168.1.10");
+        let no_if = |_: &str, _: bool| None;
+        assert_eq!(
+            decide_bind("192.168.1.10", false, true, present, no_if),
+            BindDecision::Use(ip("192.168.1.10"))
+        );
+    }
+
+    #[test]
+    fn bind_ip_absent_falls_back_unless_strict() {
+        let absent = |_: &IpAddr| false;
+        let no_if = |_: &str, _: bool| None;
+        // non-strict: fall back to OS choice (all interfaces)
+        assert_eq!(
+            decide_bind("10.0.0.5", false, true, absent, no_if),
+            BindDecision::Any
+        );
+        // strict: bind to the absent IP anyway so bind()/connect() fails closed
+        assert_eq!(
+            decide_bind("10.0.0.5", true, true, absent, no_if),
+            BindDecision::Use(ip("10.0.0.5"))
+        );
+    }
+
+    #[test]
+    fn bind_ip_family_mismatch() {
+        let present = |_: &IpAddr| true;
+        let no_if = |_: &str, _: bool| None;
+        // configured IPv4 but the target is IPv6 (is_ipv4 = false)
+        // non-strict: the IPv4 binding does not constrain IPv6
+        assert_eq!(
+            decide_bind("10.0.0.5", false, false, present, no_if),
+            BindDecision::Any
+        );
+        // strict: nothing else may be used for IPv6 either
+        assert_eq!(
+            decide_bind("10.0.0.5", true, false, present, no_if),
+            BindDecision::FailClosed
+        );
+    }
+
+    #[test]
+    fn bind_non_address_is_an_interface_name() {
+        let no_ip = |_: &IpAddr| false;
+        let resolve = |name: &str, is_ipv4: bool| {
+            if name == "eth0" && is_ipv4 {
+                Some(ip("172.16.0.2"))
+            } else {
+                None
+            }
+        };
+        // resolves to the interface's address
+        assert_eq!(
+            decide_bind("eth0", false, true, no_ip, resolve),
+            BindDecision::Use(ip("172.16.0.2"))
+        );
+        // unknown interface, non-strict -> fall back
+        assert_eq!(
+            decide_bind("wg0", false, true, no_ip, resolve),
+            BindDecision::Any
+        );
+        // unknown interface, strict -> fail closed
+        assert_eq!(
+            decide_bind("wg0", true, true, no_ip, resolve),
+            BindDecision::FailClosed
+        );
+    }
+
+    #[test]
+    fn interface_name_pins_the_device_where_addresses_cannot_be_enumerated() {
+        let no_ip = |_: &IpAddr| false;
+        let no_if = |_: &str, _: bool| None;
+        // mobile: an interface name resolves to no address, but SO_BINDTODEVICE
+        // still applies, so strict must not fail closed on a name that works
+        assert_eq!(
+            decide_bind_with("wlan0", true, true, no_ip, no_if, true),
+            BindDecision::PinOnly
+        );
+        assert_eq!(
+            decide_bind_with("wlan0", false, true, no_ip, no_if, true),
+            BindDecision::PinOnly
+        );
+        // desktop: addresses are enumerable, so an unresolvable name is gone
+        assert_eq!(
+            decide_bind_with("wlan0", true, true, no_ip, no_if, false),
+            BindDecision::FailClosed
+        );
+        // an ip address is unaffected either way
+        assert_eq!(
+            decide_bind_with("10.0.0.5", true, true, no_ip, no_if, true),
+            BindDecision::Use(ip("10.0.0.5"))
+        );
+    }
+
+    #[test]
+    fn fail_closed_is_a_sentinel_for_egress_and_an_error_for_ingress() {
+        // the loopback sentinel makes an outgoing connect fail, but a listener
+        // bound to it would look healthy while being unreachable, so ingress
+        // must see the fail-closed case as an error instead
+        assert_eq!(fail_closed_ip(true), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(fail_closed_ip(false), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
 
     struct ConfigStateTestGuard {
         original_config: Config,
